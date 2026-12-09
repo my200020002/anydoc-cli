@@ -6,7 +6,7 @@ description = "Convert documents to Markdown with anydoc, auto-incrementing _001
 
 [dependencies]
 anydoc = "0.2.5"
-cpui = "0.1.4"
+cpui = "0.2.0"
 
 [profile.release]
 opt-level = 3
