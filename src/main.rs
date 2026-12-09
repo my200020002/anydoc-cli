@@ -1,11 +1,14 @@
+#![windows_subsystem = "windows"]
+
+use cpui::{App, AppControl, Options, Ui};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-const VERSION: &str = "1.0.0";
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "doc", "docx", "docm",
@@ -19,23 +22,6 @@ fn is_supported(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => SUPPORTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()),
         None => false,
-    }
-}
-
-fn log_line(message: &str) {
-    if let Ok(local) = env::var("LOCALAPPDATA") {
-        let dir = Path::new(&local).join("anydoc-cli");
-        if fs::create_dir_all(&dir).is_ok() {
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("convert.log"))
-                .and_then(|mut f| writeln!(f, "{} - {}", ts, message));
-        }
     }
 }
 
@@ -78,122 +64,133 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {
                 collect_files(&entry.path(), out);
             }
         }
-    } else {
-        println!("  [SKIP] path not found: {}", path.display());
     }
 }
 
-fn print_help() {
-    println!("Usage:");
-    println!("  Drop files onto anydoc-cli.exe, or right-click a file -> Send to -> anydoc-cli");
-    println!("  anydoc-cli.exe <file> [file ...] [--no-pause]");
-    println!();
-    println!("Output: same folder as source, same name with .md.");
-    println!("If the .md exists, tries _001.md, _002.md, ... until a free name is found.");
-    println!("Conversion is fully offline and uses the anydoc Rust engine.");
+struct Converter {
+    files: Vec<PathBuf>,
+    started: bool,
+    /// 0..=1000，即百分比的 10 倍
+    progress: Arc<AtomicUsize>,
+    done: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
 }
 
-fn main() {
+impl Converter {
+    fn new(files: Vec<PathBuf>, status: String) -> Self {
+        Self {
+            files,
+            started: false,
+            progress: Arc::new(AtomicUsize::new(0)),
+            done: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(status)),
+        }
+    }
+}
+
+fn worker(
+    files: Vec<PathBuf>,
+    progress: Arc<AtomicUsize>,
+    done: Arc<AtomicBool>,
+    status: Arc<Mutex<String>>,
+    waker: cpui::Waker,
+) {
+    // 让窗口先画出 0% 的状态
+    thread::sleep(Duration::from_millis(120));
+
+    let total = files.len();
+    for (index, source) in files.iter().enumerate() {
+        {
+            let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+
+        if let Ok(markdown) = anydoc::to_markdown(source) {
+            let target = unique_output_path(source);
+            let _ = fs::write(&target, markdown.as_bytes());
+        }
+
+        let value = if total == 0 {
+            0
+        } else {
+            ((index + 1) * 1000) / total
+        };
+        progress.store(value, Ordering::Relaxed);
+        waker.wake();
+    }
+
+    {
+        let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = "完成".to_string();
+    }
+
+    // 100% 停留 0.5 秒后退出
+    thread::sleep(Duration::from_millis(500));
+    done.store(true, Ordering::Relaxed);
+    waker.wake();
+}
+
+impl App for Converter {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column().p(24).gap(12).children(|ui| {
+            ui.heading("anydoc-cli");
+            let status = self
+                .status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            ui.text(format_args!("{}", status));
+            let value = self.progress.load(Ordering::Relaxed);
+            ui.progress(value as f64 / 1000.0).w(320);
+            ui.text(format_args!("{}%", value / 10));
+        });
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if !self.started {
+            self.started = true;
+            let waker = app.waker();
+            let files = self.files.clone();
+            let progress = Arc::clone(&self.progress);
+            let done = Arc::clone(&self.done);
+            let status = Arc::clone(&self.status);
+            thread::spawn(move || worker(files, progress, done, status, waker));
+        }
+
+        if app.windows().is_empty() || self.done.load(Ordering::Relaxed) {
+            app.quit();
+        }
+    }
+}
+
+fn main() -> Result<(), cpui::Error> {
     let raw: Vec<OsString> = env::args_os().skip(1).collect();
-    let mut no_pause = false;
     let mut inputs: Vec<PathBuf> = Vec::new();
 
     for arg in raw {
-        let text = arg.to_string_lossy().into_owned();
-        match text.as_str() {
-            "--no-pause" => no_pause = true,
-            "-h" | "--help" => {
-                print_help();
-                return;
-            }
-            "-V" | "--version" => {
-                println!("anydoc-cli {}", VERSION);
-                return;
-            }
-            _ if text.starts_with("--") => {
-                println!("  [SKIP] unknown option: {}", text);
-            }
-            _ => inputs.push(PathBuf::from(arg)),
+        if arg.to_string_lossy().starts_with("--") {
+            continue;
         }
+        inputs.push(PathBuf::from(arg));
     }
 
-    println!("anydoc-cli v{} | offline | anydoc Rust engine", VERSION);
-    println!();
+    let mut found = Vec::new();
+    for input in &inputs {
+        collect_files(input, &mut found);
+    }
+    let files: Vec<PathBuf> = found.into_iter().filter(|p| is_supported(p)).collect();
 
-    if inputs.is_empty() {
-        print_help();
+    let status = if files.is_empty() {
+        "没有可转换的文件".to_string()
     } else {
-        let mut found = Vec::new();
-        for input in &inputs {
-            collect_files(input, &mut found);
-        }
+        "准备转换...".to_string()
+    };
 
-        let todo: Vec<PathBuf> = found.into_iter().filter(|p| is_supported(p)).collect();
+    let options = Options::new("anydoc-cli").size(380, 150).resizable(false);
 
-        if todo.is_empty() {
-            println!("No supported documents found.");
-            println!("Supported: doc/docx/pdf/pptx/xlsx/odt/rtf/epub/csv etc.");
-        } else {
-            println!("{} file(s) to convert", todo.len());
-            println!();
-
-            let mut ok = 0usize;
-            let mut failed = 0usize;
-
-            for source in &todo {
-                let started = Instant::now();
-                let file_name = source
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-
-                match anydoc::to_markdown(source) {
-                    Ok(markdown) => {
-                        let target = unique_output_path(source);
-                        let target_name = target
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        match fs::write(&target, markdown.as_bytes()) {
-                            Ok(_) => {
-                                ok += 1;
-                                println!(
-                                    "  [OK]   {} -> {} ({:.2}s)",
-                                    file_name,
-                                    target_name,
-                                    started.elapsed().as_secs_f64()
-                                );
-                                log_line(&format!("[OK] {} -> {}", source.display(), target.display()));
-                            }
-                            Err(e) => {
-                                failed += 1;
-                                println!("  [FAIL] {} : write error: {}", file_name, e);
-                                log_line(&format!("[FAIL] {} : write error: {}", source.display(), e));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        println!("  [FAIL] {} : {}", file_name, e);
-                        log_line(&format!("[FAIL] {} : {}", source.display(), e));
-                    }
-                }
-            }
-
-            println!();
-            println!("====================================================");
-            println!("Total {} | OK {} | Failed {}", todo.len(), ok, failed);
-            println!("Log: %LOCALAPPDATA%\\anydoc-cli\\convert.log");
-            println!("====================================================");
-        }
-    }
-
-    if !no_pause {
-        println!();
-        println!("Press Enter to exit...");
-        let mut buffer = String::new();
-        let _ = io::stdin().read_line(&mut buffer);
-    }
+    cpui::run(options, Converter::new(files, status))
 }
