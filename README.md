@@ -3,7 +3,7 @@
 用 Rust + [anydoc](https://github.com/firecrawl/anydoc) 把 Word / PPT / Excel / PDF / EPUB / RTF / CSV 等文档转成 Markdown，界面基于 [cpui](https://github.com/DEEIX-AI/cpui)。
 
 - 完全离线，不联网、不上传文件
-- **图形界面，无黑色控制台窗口**
+- **图形界面，无黑色控制台窗口**；窗口在屏幕中央打开，带自定义图标（标题栏和任务栏）
 - 进度条：单文件从 0% 到 100%；多文件按完成数比例递增；到 100% 后停留 0.5 秒自动退出
 - 输出到源文件**同目录、同名 `.md`**
 - 同名 `.md` 已存在时，依次尝试 `_001.md`、`_002.md` …… 直到找到空位
@@ -17,6 +17,7 @@
 anydoc-cli/
 ├── Cargo.toml
 ├── src/main.rs
+├── assets/icon.png
 ├── install_sendto.bat
 ├── .gitignore
 └── .github/workflows/build.yml
@@ -53,6 +54,7 @@ anydoc-cli.exe "D:\docs\report.docx" "D:\docs\slides.pptx"
 ## 说明
 
 - 二进制用 MSVC 静态 CRT 编译，目标机器**不需要**另外安装 Visual C++ Redistributable。
+- `assets/icon.png` 在编译时嵌入 exe，运行时不依赖外部图片文件。
 - 扫描版 / 纯图片 PDF 无法转换（anydoc 本地不做 OCR）；失败文件会被跳过，不影响其余文件，进度继续推进。
 - 本版本没有日志功能，也不会写 `convert.log`。
 - Release 使用仓库自带的 `GITHUB_TOKEN`，工作流已声明 `contents: write` 权限；若组织限制了 token 写入权限，需要在仓库设置里开启。

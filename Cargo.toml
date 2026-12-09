@@ -1,6 +1,6 @@
 [package]
 name = "anydoc-cli"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Convert documents to Markdown with anydoc, auto-incrementing _001 suffix"
 

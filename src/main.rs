@@ -1,6 +1,6 @@
 #![windows_subsystem = "windows"]
 
-use cpui::{App, AppControl, Options, Ui};
+use cpui::{App, AppControl, Bitmap, Options, Ui};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -190,7 +190,13 @@ fn main() -> Result<(), cpui::Error> {
         "准备转换...".to_string()
     };
 
-    let options = Options::new("anydoc-cli").size(380, 150).resizable(false);
+    let icon = Bitmap::from_png(include_bytes!("../assets/icon.png"))
+        .expect("embedded icon.png should be a valid PNG");
+    let options = Options::new("anydoc-cli")
+        .size(380, 150)
+        .resizable(false)
+        .centered()
+        .icon(icon);
 
     cpui::run(options, Converter::new(files, status))
 }
