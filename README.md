@@ -16,8 +16,10 @@
 ```
 anydoc-cli/
 ├── Cargo.toml
+├── build.rs
 ├── src/main.rs
 ├── assets/icon.png
+├── assets/icon.ico
 ├── install_sendto.bat
 ├── .gitignore
 └── .github/workflows/build.yml
@@ -54,7 +56,8 @@ anydoc-cli.exe "D:\docs\report.docx" "D:\docs\slides.pptx"
 ## 说明
 
 - 二进制用 MSVC 静态 CRT 编译，目标机器**不需要**另外安装 Visual C++ Redistributable。
-- `assets/icon.png` 在编译时嵌入 exe，运行时不依赖外部图片文件。
+- 图标分两处：`assets/icon.ico` 由 `build.rs` 在编译时写入 exe 资源段，决定**桌面 / 资源管理器 / 任务栏**的文件图标（七种尺寸，16–256）；`assets/icon.png` 嵌入程序内部，决定**运行时窗口**标题栏图标。两者都不依赖外部文件。
+- 如果桌面上仍显示旧图标，是 Windows 图标缓存未刷新：右键桌面 → 刷新（F5），或注销后重新登录。
 - 扫描版 / 纯图片 PDF 无法转换（anydoc 本地不做 OCR）；失败文件会被跳过，不影响其余文件，进度继续推进。
 - 本版本没有日志功能，也不会写 `convert.log`。
 - Release 使用仓库自带的 `GITHUB_TOKEN`，工作流已声明 `contents: write` 权限；若组织限制了 token 写入权限，需要在仓库设置里开启。
