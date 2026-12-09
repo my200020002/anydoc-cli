@@ -1,0 +1,88 @@
+name: Build anydoc-cli (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to use yyyyMMddHHmmss)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release binary
+        env:
+          # Statically link the C runtime so the exe needs no VC++ Redistributable.
+          # If the build ever fails on this line, remove the RUSTFLAGS block and
+          # install VC++ Redistributable on the target machine instead.
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Prepare artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifact | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\anydoc-cli.exe artifact\anydoc-cli.exe
+          Copy-Item install_sendto.bat artifact\install_sendto.bat
+          Compress-Archive -Path artifact\* -DestinationPath anydoc-cli-windows-x64.zip -Force
+          Get-ChildItem artifact | Select-Object Name, Length
+          Get-Item anydoc-cli-windows-x64.zip | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anydoc-cli-windows-x64
+          path: |
+            artifact/
+            anydoc-cli-windows-x64.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Resolve release tag
+        id: release_tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = Get-Date -Format 'yyyyMMddHHmmss'
+          }
+          $tag = $tag.Trim()
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
+          Write-Host "Release tag: $tag"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          name: ${{ steps.release_tag.outputs.tag }}
+          body: |
+            anydoc-cli - offline document to Markdown converter based on anydoc (Rust engine).
+
+            Assets:
+            - anydoc-cli.exe
+            - install_sendto.bat
+            - anydoc-cli-windows-x64.zip
+          files: |
+            artifact/anydoc-cli.exe
+            artifact/install_sendto.bat
+            anydoc-cli-windows-x64.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
