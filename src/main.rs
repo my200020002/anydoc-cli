@@ -25,6 +25,29 @@ fn is_supported(path: &Path) -> bool {
     }
 }
 
+/// 探测文件是否正被其他进程占用。
+/// Windows 下以「不允许任何共享」的方式打开：只要别人还开着句柄就会失败。
+#[cfg(windows)]
+fn is_file_locked(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_err()
+}
+
+#[cfg(not(windows))]
+fn is_file_locked(_path: &Path) -> bool {
+    false
+}
+
+fn push_warning(warnings: &Arc<Mutex<Vec<String>>>, message: String) {
+    let mut guard = warnings.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(message);
+}
+
 /// 同名 .md 已存在时，依次尝试 name_001.md、name_002.md ... 直到找到空位。
 fn unique_output_path(source: &Path) -> PathBuf {
     let parent = source.parent().unwrap_or_else(|| Path::new("."));
@@ -74,6 +97,10 @@ struct Converter {
     progress: Arc<AtomicUsize>,
     done: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
+    /// 被占用 / 转换失败的文件，展示在窗口里提醒用户
+    warnings: Arc<Mutex<Vec<String>>>,
+    /// 用户点击「确认并关闭」后置位，才允许退出
+    confirm_quit: Arc<AtomicBool>,
 }
 
 impl Converter {
@@ -84,6 +111,8 @@ impl Converter {
             progress: Arc::new(AtomicUsize::new(0)),
             done: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(status)),
+            warnings: Arc::new(Mutex::new(Vec::new())),
+            confirm_quit: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -93,6 +122,7 @@ fn worker(
     progress: Arc<AtomicUsize>,
     done: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
+    warnings: Arc<Mutex<Vec<String>>>,
     waker: cpui::Waker,
 ) {
     // 让窗口先画出 0% 的状态
@@ -100,18 +130,41 @@ fn worker(
 
     let total = files.len();
     for (index, source) in files.iter().enumerate() {
+        let name = source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         {
             let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+            *guard = name.clone();
         }
 
-        if let Ok(markdown) = anydoc::to_markdown(source) {
-            let target = unique_output_path(source);
-            let _ = fs::write(&target, markdown.as_bytes());
+        // 文件被别的程序打开时，先不要读写，避免生成 0 字节的 md
+        if is_file_locked(source) {
+            push_warning(&warnings, format!("{}：文件被占用，已跳过", name));
+        } else {
+            match anydoc::to_markdown(source) {
+                // 空结果一律不落盘，否则会把目标 md 写成 0 字节
+                Ok(markdown) if !markdown.is_empty() => {
+                    let target = unique_output_path(source);
+                    if let Err(err) = fs::write(&target, markdown.as_bytes()) {
+                        push_warning(
+                            &warnings,
+                            format!("{}：写入 md 失败（{}）", name, err),
+                        );
+                    }
+                }
+                Ok(_) => {
+                    push_warning(
+                        &warnings,
+                        format!("{}：转换结果为空，未生成 md", name),
+                    );
+                }
+                Err(err) => {
+                    push_warning(&warnings, format!("{}：转换失败（{}）", name, err));
+                }
+            }
         }
 
         let value = if total == 0 {
@@ -128,7 +181,7 @@ fn worker(
         *guard = "完成".to_string();
     }
 
-    // 100% 停留 0.5 秒后退出
+    // 100% 停留 0.5 秒后进入待确认状态
     thread::sleep(Duration::from_millis(500));
     done.store(true, Ordering::Relaxed);
     waker.wake();
@@ -147,6 +200,30 @@ impl App for Converter {
             let value = self.progress.load(Ordering::Relaxed);
             ui.progress(value as f64 / 1000.0).w(320);
             ui.text(format_args!("{}%", value / 10));
+
+            let warnings = self
+                .warnings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if !warnings.is_empty() {
+                ui.alert(format_args!(
+                    "有 {} 个文件未完成转换，请检查后手动关闭：",
+                    warnings.len()
+                ));
+                for warning in warnings.iter().take(8) {
+                    ui.text(format_args!("• {}", warning));
+                }
+                if warnings.len() > 8 {
+                    ui.text(format_args!("…… 等共 {} 项", warnings.len()));
+                }
+                // 处理结束后才允许关闭，避免中途退出打断其余文件
+                if self.done.load(Ordering::Relaxed)
+                    && ui.button("确认并关闭").primary().clicked()
+                {
+                    self.confirm_quit.store(true, Ordering::Relaxed);
+                }
+            }
         });
     }
 
@@ -158,10 +235,20 @@ impl App for Converter {
             let progress = Arc::clone(&self.progress);
             let done = Arc::clone(&self.done);
             let status = Arc::clone(&self.status);
-            thread::spawn(move || worker(files, progress, done, status, waker));
+            let warnings = Arc::clone(&self.warnings);
+            thread::spawn(move || worker(files, progress, done, status, warnings, waker));
         }
 
-        if app.windows().is_empty() || self.done.load(Ordering::Relaxed) {
+        let warnings_exist = !self
+            .warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let should_quit = app.windows().is_empty()
+            || self.confirm_quit.load(Ordering::Relaxed)
+            || (self.done.load(Ordering::Relaxed) && !warnings_exist);
+
+        if should_quit {
             app.quit();
         }
     }
@@ -193,8 +280,8 @@ fn main() -> Result<(), cpui::Error> {
     let icon = Bitmap::from_png(include_bytes!("../assets/icon.png"))
         .expect("embedded icon.png should be a valid PNG");
     let options = Options::new("anydoc-cli")
-        .size(380, 150)
-        .resizable(false)
+        .size(460, 340)
+        .resizable(true)
         .centered()
         .icon(icon);
 
